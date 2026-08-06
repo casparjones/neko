@@ -246,7 +246,7 @@ install_tray() {
 
     # --- summary ------------------------------------------------------------
     printf '\n'
-    printf '  %sLog file:%s  ~/.local/share/mao/tray.log\n' "${C_DIM}" "${C_RESET}"
+    printf '  %sLogs:%s      ~/.local/share/mao/logs/tray-YYYY-MM-DD.log\n' "${C_DIM}" "${C_RESET}"
     printf '  %sConfig:%s    ~/.config/mao/tray.json\n' "${C_DIM}" "${C_RESET}"
     printf '\n'
     ok "start now with: ${C_BOLD}mao-tray &${C_RESET}"

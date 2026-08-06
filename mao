@@ -4,7 +4,7 @@
 
 set -o pipefail
 
-readonly MAO_VERSION="0.1.7"
+readonly MAO_VERSION="0.1.8"
 readonly MAO_REPO="https://github.com/casparjones/mao"
 readonly MAO_HOMEPAGE="https://casparjones.github.io/mao/"
 # GitHub contents API (raw media type) bypasses the raw.githubusercontent.com

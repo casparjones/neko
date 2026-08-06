@@ -366,7 +366,7 @@ footer a:hover { color: var(--fg); text-decoration: none; }
     </div>
 
     <h1 class="hero-title">mao</h1>
-    <div class="version-badge">v0.1.7</div>
+    <div class="version-badge">v0.1.8</div>
     <p class="tagline"><code>paru</code>, but friendlier.</p>
 
     <div class="install-box">
@@ -489,7 +489,12 @@ footer a:hover { color: var(--fg); text-decoration: none; }
       <div class="tray-card">
         <div class="tray-card-icon">🔇</div>
         <h3>Silent updates</h3>
-        <p>Runs <code>paru -Syu --noconfirm</code> in the background. Everything is logged to <code>~/.local/share/mao/tray.log</code>.</p>
+        <p>Runs <code>paru -Syu --noconfirm</code> in the background. Everything is logged to <code>~/.local/share/mao/logs/tray-YYYY-MM-DD.log</code> — one file per day, a week is kept.</p>
+      </div>
+      <div class="tray-card">
+        <div class="tray-card-icon">📊</div>
+        <h3>Live progress</h3>
+        <p>Updates you start from the menu report into your desktop's job notification — package counter and progress bar, from the first second to the result.</p>
       </div>
       <div class="tray-card">
         <div class="tray-card-icon">⚙️</div>
