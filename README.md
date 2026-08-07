@@ -49,7 +49,7 @@ chmod +x ~/.local/bin/mao
 
 | mao | paru | description |
 |-----|------|-------------|
-| `mao update` | `paru -Syu` | update system + AUR |
+| `mao update` | `paru -Syu` | update system + AUR, then flatpak & snap |
 | `mao update-db` | `paru -Syy` | refresh package database |
 | `mao install <pkg>` | `paru -S <pkg>` | install package(s) |
 | `mao remove <pkg>` | `paru -Rns <pkg>` | remove pkg + deps + configs |
@@ -63,9 +63,57 @@ chmod +x ~/.local/bin/mao
 | `mao clean` | `paru -Sc` | clean package cache |
 | `mao clean-all` | `paru -Scc` | empty package cache |
 | `mao autoremove` | `paru -Rns $(paru -Qtdq)` | remove orphans (with preview) |
-| `mao outdated` | `paru -Qu` | show available updates |
+| `mao outdated` | `paru -Qu` | show available updates (incl. flatpak & snap) |
+| `mao flatpaks` | — | system vs. per-user flatpaks, with a recommendation |
+| `mao flatpak-to-user` | — | move system flatpaks to a per-user install |
 | `mao help` | — | show help |
 | `mao version` | — | show mao & paru version |
+
+### Beyond pacman
+
+`mao update` and `mao outdated` also cover **flatpak** and **snap** — but only
+when their tool is actually installed, and always after pacman/AUR is through.
+A system that pacman calls up to date can still have stale flatpaks; mao reports
+both so nothing hides.
+
+```sh
+mao update                  # paru -Syu, then flatpak update, then snap refresh
+mao update --no-flatpak     # skip flatpaks
+mao update --only-pacman    # pacman/AUR only, like before
+```
+
+Firmware (`fwupdmgr`) is deliberately left out: it can require a reboot and is
+not something to update unattended.
+
+#### System-wide vs. per-user flatpaks
+
+`mao flatpaks` shows how your flatpaks are split and whether moving them is
+worth it — it reads the actual polkit rule to decide:
+
+```sh
+mao flatpaks
+# flatpak — 6 system-wide, 0 per-user
+# …
+# maomao: polkit allows an active session to update system flatpaks without a password
+```
+
+If polkit's `allow_active` is `yes` (the common default), system-wide flatpaks
+already update without a password — a locked screen still counts as an active
+session. Migrating then buys nothing and re-downloads every app and runtime.
+It only pays off when updates must run with no active session at all, e.g. from
+a systemd timer without a login.
+
+If you do want to migrate:
+
+```sh
+mao flatpak-to-user --dry-run   # show the plan, change nothing
+mao flatpak-to-user             # asks before touching anything
+```
+
+Each app is installed for your user first and only removed from the system
+install once that succeeded. App data in `~/.var/app` is shared between both
+scopes and stays untouched. Apps that were sideloaded from a local `.flatpak`
+bundle have no remote to reinstall from — those are listed and left alone.
 
 ### Passthrough
 

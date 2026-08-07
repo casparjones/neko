@@ -173,7 +173,18 @@ def _clean_line(raw: str) -> tuple[str, bool]:
 # ---------------------------------------------------------------------------
 # Config
 # ---------------------------------------------------------------------------
-_DEFAULTS: dict = {"auto_update": False}
+_DEFAULTS: dict = {
+    "auto_update": False,
+    #: also update flatpaks / snaps when their tool is installed
+    "update_flatpak": True,
+    "update_snap": True,
+    #: "auto"   — both scopes; polkit lets an *active* session update signed
+    #:            system flatpaks without a password, and a locked session
+    #:            simply skips the step instead of blocking on a prompt
+    #: "user"   — only per-user installations (never needs authorization)
+    #: "system" — only system-wide installations
+    "flatpak_scope": "auto",
+}
 
 
 def _load_conf() -> dict:
@@ -195,23 +206,106 @@ def _is_garuda() -> bool:
 
 
 # ---------------------------------------------------------------------------
+# Extra package systems — pacman/AUR stays the core, these run alongside it
+# and are only ever touched when their tool is actually installed.
+# ---------------------------------------------------------------------------
+def _has(tool: str) -> bool:
+    return shutil.which(tool) is not None
+
+
+def _flatpak_scope_args(scope: str) -> list[str]:
+    if scope == "user":
+        return ["--user"]
+    if scope == "system":
+        return ["--system"]
+    return []       # "auto" — whatever flatpak considers installed
+
+
+def _flatpak_update_cmd(scope: str) -> list[str]:
+    # --noninteractive keeps a background run from ever waiting on a polkit
+    # prompt: it fails fast instead, and the step is logged as skipped.
+    return ["flatpak", "update", "-y", "--noninteractive",
+            *_flatpak_scope_args(scope)]
+
+
+def _count_flatpak_updates(scope: str) -> list[str]:
+    if not _has("flatpak"):
+        return []
+    try:
+        r = subprocess.run(
+            ["flatpak", "remote-ls", "--updates", *_flatpak_scope_args(scope)],
+            capture_output=True, text=True, timeout=120,
+        )
+        return [ln.strip() for ln in r.stdout.splitlines() if ln.strip()]
+    except Exception as exc:
+        log.error("flatpak check failed: %s", exc)
+        return []
+
+
+def _count_snap_updates() -> list[str]:
+    if not _has("snap"):
+        return []
+    try:
+        r = subprocess.run(
+            ["snap", "refresh", "--list"],
+            capture_output=True, text=True, timeout=120,
+        )
+        out = []
+        for ln in r.stdout.splitlines():
+            ln = ln.strip()
+            # Skip the table header and the "nothing to do" line.
+            if not ln or ln.startswith("Name") or "up to date" in ln:
+                continue
+            out.append(ln)
+        return out
+    except Exception as exc:
+        log.error("snap check failed: %s", exc)
+        return []
+
+
+# ---------------------------------------------------------------------------
 # Worker threads
 # ---------------------------------------------------------------------------
 class CheckThread(QThread):
-    done = pyqtSignal(list)
+    #: (all pending items, per-source counts)
+    done = pyqtSignal(list, dict)
+
+    def __init__(self, conf: dict) -> None:
+        super().__init__()
+        self._conf = conf
 
     def run(self) -> None:
+        pkgs: list[str] = []
+        counts: dict = {}
         try:
             r = subprocess.run(
                 ["paru", "-Qu"],
                 capture_output=True, text=True, timeout=60,
             )
             pkgs = [ln.strip() for ln in r.stdout.splitlines() if ln.strip()]
-            log.info("check: %d update(s) available", len(pkgs))
-            self.done.emit(pkgs)
+            counts["pacman"] = len(pkgs)
         except Exception as exc:
             log.error("check failed: %s", exc)
-            self.done.emit([])
+
+        # Flatpak and snap are counted too — a system can be "up to date"
+        # according to pacman while flatpaks are stale.
+        if self._conf.get("update_flatpak", True):
+            extra = _count_flatpak_updates(self._conf.get("flatpak_scope", "auto"))
+            if extra:
+                counts["flatpak"] = len(extra)
+                pkgs += [f"[flatpak] {ln}" for ln in extra]
+        if self._conf.get("update_snap", True):
+            extra = _count_snap_updates()
+            if extra:
+                counts["snap"] = len(extra)
+                pkgs += [f"[snap] {ln}" for ln in extra]
+
+        log.info(
+            "check: %d update(s) available (%s)",
+            len(pkgs),
+            ", ".join(f"{k}={v}" for k, v in counts.items()) or "none",
+        )
+        self.done.emit(pkgs, counts)
 
 
 class UpdateThread(QThread):
@@ -228,9 +322,10 @@ class UpdateThread(QThread):
     #: matches pacman/paru step counters like "( 3/42)" or "(12/42)"
     _STEP_RE = re.compile(r"\(\s*(\d+)\s*/\s*(\d+)\s*\)")
 
-    def __init__(self, shutdown_after: bool = False) -> None:
+    def __init__(self, shutdown_after: bool = False, conf: dict | None = None) -> None:
         super().__init__()
         self.shutdown_after = shutdown_after
+        self._conf = conf or dict(_DEFAULTS)
 
     def _run_cmd(self, cmd: list[str]) -> bool:
         """Run a command, stream output to the log and to any listener.
@@ -305,11 +400,38 @@ class UpdateThread(QThread):
                 self.done.emit(False, "paru exited with an error")
                 return
 
-            log.info("silent update finished successfully")
+            # Flatpak / snap run after pacman. A failure here does not fail the
+            # whole update — the system packages are already through, and these
+            # are the parts most likely to hit an authorization wall.
+            skipped: list[str] = []
+            if self._conf.get("update_flatpak", True) and _has("flatpak"):
+                scope = self._conf.get("flatpak_scope", "auto")
+                if not self._run_cmd(_flatpak_update_cmd(scope)):
+                    log.error(
+                        "flatpak update failed — a locked session cannot update "
+                        "system-wide flatpaks without authorization. Set "
+                        '"flatpak_scope": "user" in tray.json to only touch '
+                        "per-user installations."
+                    )
+                    skipped.append("flatpak")
+
+            if self._conf.get("update_snap", True) and _has("snap"):
+                # snapd needs root; `sudo -n` fails fast without a sudoers entry.
+                if not self._run_cmd(["sudo", "-n", "snap", "refresh"]):
+                    log.error(
+                        "snap refresh failed — add to /etc/sudoers.d/mao-tray:\n"
+                        "  %%wheel ALL=(ALL) NOPASSWD: /usr/bin/snap"
+                    )
+                    skipped.append("snap")
+
+            log.info("update finished successfully (skipped: %s)", skipped or "nothing")
             if self.shutdown_after:
                 log.info("shutting down as requested")
                 subprocess.run(["systemctl", "poweroff"], check=False)
-            self.done.emit(True, "Update completed successfully")
+            msg = "Update completed successfully"
+            if skipped:
+                msg += " — skipped: " + ", ".join(skipped)
+            self.done.emit(True, msg)
         except Exception as exc:
             log.error("silent update error: %s", exc)
             self.done.emit(False, str(exc))
@@ -564,11 +686,11 @@ class Tray:
         if self._checker and self._checker.isRunning():
             return
         self._act_status.setText("Checking…")
-        self._checker = CheckThread()
+        self._checker = CheckThread(self._conf)
         self._checker.done.connect(self._on_check_done)
         self._checker.start()
 
-    def _on_check_done(self, pkgs: list[str]) -> None:
+    def _on_check_done(self, pkgs: list[str], counts: dict) -> None:
         self._pending = pkgs
         n = len(pkgs)
         self._icon.setIcon(_make_icon(n))
@@ -578,7 +700,12 @@ class Tray:
             self._act_status.setText("System is up to date")
         else:
             s = "s" if n != 1 else ""
+            # Name the sources, so it is obvious when the pending updates are
+            # flatpaks rather than system packages.
+            detail = ", ".join(f"{v} {k}" for k, v in counts.items() if v)
             tip = f"mao — {n} update{s} available"
+            if len(counts) > 1:
+                tip += f" ({detail})"
             self._act_status.setText(f"{n} update{s} available")
             self._icon.showMessage(
                 "mao — updates available", tip,
@@ -605,7 +732,7 @@ class Tray:
         self._act_status.setText(
             "Updating before shutdown…" if shutdown_after else "Updating…"
         )
-        self._updater = UpdateThread(shutdown_after=shutdown_after)
+        self._updater = UpdateThread(shutdown_after=shutdown_after, conf=self._conf)
         self._updater.done.connect(self._on_update_done)
 
         if show_progress:

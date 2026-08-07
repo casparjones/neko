@@ -366,7 +366,7 @@ footer a:hover { color: var(--fg); text-decoration: none; }
     </div>
 
     <h1 class="hero-title">mao</h1>
-    <div class="version-badge">v0.1.8</div>
+    <div class="version-badge">v0.1.10</div>
     <p class="tagline"><code>paru</code>, but friendlier.</p>
 
     <div class="install-box">
@@ -401,7 +401,7 @@ footer a:hover { color: var(--fg); text-decoration: none; }
       <div class="cmd-row" role="row">
         <span class="cmd-mao"><span class="p">$ </span>mao update</span>
         <span class="cmd-paru">paru -Syu</span>
-        <span class="cmd-desc">update system + AUR</span>
+        <span class="cmd-desc">update system + AUR, then flatpak &amp; snap</span>
       </div>
       <div class="cmd-row" role="row">
         <span class="cmd-mao"><span class="p">$ </span>mao update-db</span>
@@ -451,7 +451,12 @@ footer a:hover { color: var(--fg); text-decoration: none; }
       <div class="cmd-row" role="row">
         <span class="cmd-mao"><span class="p">$ </span>mao outdated</span>
         <span class="cmd-paru">paru -Qu</span>
-        <span class="cmd-desc">show available updates</span>
+        <span class="cmd-desc">available updates, incl. flatpak &amp; snap</span>
+      </div>
+      <div class="cmd-row" role="row">
+        <span class="cmd-mao"><span class="p">$ </span>mao flatpaks</span>
+        <span class="cmd-paru">—</span>
+        <span class="cmd-desc">system vs. per-user flatpaks + advice</span>
       </div>
       <div class="cmd-row" role="row">
         <span class="cmd-mao"><span class="p">$ </span>mao clean</span>
@@ -484,7 +489,7 @@ footer a:hover { color: var(--fg); text-decoration: none; }
       <div class="tray-card">
         <div class="tray-card-icon">🕐</div>
         <h3>Hourly checks</h3>
-        <p>Polls <code>paru -Qu</code> every hour and shows a desktop notification when updates are ready.</p>
+        <p>Polls <code>paru -Qu</code> every hour — plus flatpak and snap — and shows a desktop notification when updates are ready.</p>
       </div>
       <div class="tray-card">
         <div class="tray-card-icon">🔇</div>
@@ -495,6 +500,11 @@ footer a:hover { color: var(--fg); text-decoration: none; }
         <div class="tray-card-icon">📊</div>
         <h3>Live progress</h3>
         <p>Updates you start from the menu report into your desktop's job notification — package counter and progress bar, from the first second to the result.</p>
+      </div>
+      <div class="tray-card">
+        <div class="tray-card-icon">📦</div>
+        <h3>Flatpak &amp; snap aware</h3>
+        <p>Counts and updates flatpaks and snaps alongside pacman/AUR, so a system that pacman calls up to date cannot hide stale apps. <code>mao flatpaks</code> also tells you whether moving them to a per-user install is worth it — it reads the polkit rule to decide.</p>
       </div>
       <div class="tray-card">
         <div class="tray-card-icon">⚙️</div>

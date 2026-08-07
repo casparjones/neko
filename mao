@@ -4,7 +4,7 @@
 
 set -o pipefail
 
-readonly MAO_VERSION="0.1.8"
+readonly MAO_VERSION="0.1.10"
 readonly MAO_REPO="https://github.com/casparjones/mao"
 readonly MAO_HOMEPAGE="https://casparjones.github.io/mao/"
 # GitHub contents API (raw media type) bypasses the raw.githubusercontent.com
@@ -64,6 +64,27 @@ is_garuda() {
 }
 
 # ---------------------------------------------------------------------------
+# Extra package systems — only ever touched when their tool is installed.
+# pacman/AUR remains mao's core; these run alongside it.
+# ---------------------------------------------------------------------------
+has_flatpak() { command -v flatpak >/dev/null 2>&1; }
+has_snap()    { command -v snap >/dev/null 2>&1; }
+
+# Count pending updates so `mao outdated` reports the whole picture, not just
+# what pacman knows about.
+flatpak_outdated() {
+    has_flatpak || return 0
+    flatpak remote-ls --updates 2>/dev/null
+}
+
+snap_outdated() {
+    has_snap || return 0
+    # `snap refresh --list` prints a header line plus one line per update, and
+    # "All snaps up to date." when there is nothing to do.
+    snap refresh --list 2>/dev/null | sed '/^Name[[:space:]]/d; /All snaps up to date/d'
+}
+
+# ---------------------------------------------------------------------------
 # Logo, help, version
 # ---------------------------------------------------------------------------
 print_logo() {
@@ -84,6 +105,8 @@ ${C_BOLD}USAGE${C_RESET}
 
 ${C_BOLD}COMMANDS${C_RESET}
   ${C_GREEN}update${C_RESET}              Update system + AUR          ${C_DIM}(paru -Syu)${C_RESET}
+                      ${C_DIM}…then flatpak & snap, if installed${C_RESET}
+                      ${C_DIM}skip with --no-flatpak / --no-snap / --only-pacman${C_RESET}
   ${C_GREEN}update-db${C_RESET}           Refresh package database     ${C_DIM}(paru -Syy)${C_RESET}
   ${C_GREEN}install${C_RESET} <pkg...>    Install package(s)           ${C_DIM}(paru -S)${C_RESET}
   ${C_GREEN}remove${C_RESET} <pkg...>     Remove pkg + deps + configs  ${C_DIM}(paru -Rns)${C_RESET}
@@ -97,7 +120,10 @@ ${C_BOLD}COMMANDS${C_RESET}
   ${C_GREEN}clean${C_RESET}               Clean package cache          ${C_DIM}(paru -Sc)${C_RESET}
   ${C_GREEN}clean-all${C_RESET}           Empty package cache          ${C_DIM}(paru -Scc)${C_RESET}
   ${C_GREEN}autoremove${C_RESET} [--no-info] Remove orphans             ${C_DIM}(paru -Rns \$(paru -Qtdq))${C_RESET}
-  ${C_GREEN}outdated${C_RESET}            Show available updates       ${C_DIM}(paru -Qu)${C_RESET}
+  ${C_GREEN}outdated${C_RESET}            Show available updates       ${C_DIM}(paru -Qu + flatpak/snap)${C_RESET}
+  ${C_GREEN}flatpaks${C_RESET}            System vs. per-user flatpaks, with a recommendation
+  ${C_GREEN}flatpak-to-user${C_RESET}     Move system flatpaks to a per-user install
+                      ${C_DIM}preview first with --dry-run, skip the prompt with -y${C_RESET}
   ${C_GREEN}help${C_RESET}                Show this help
   ${C_GREEN}version${C_RESET}             Show mao & paru version
   ${C_GREEN}system update${C_RESET}       Update mao itself to the latest version
@@ -129,6 +155,20 @@ print_version() {
 # Commands that need a bit more than a simple paru invocation
 # ---------------------------------------------------------------------------
 cmd_update() {
+    local do_flatpak=1 do_snap=1
+    local -a paru_args=()
+
+    # mao's own flags are filtered out here so they never reach paru.
+    local arg
+    for arg in "$@"; do
+        case "$arg" in
+            --no-flatpak) do_flatpak=0 ;;
+            --no-snap)    do_snap=0 ;;
+            --only-pacman) do_flatpak=0; do_snap=0 ;;
+            *)            paru_args+=("$arg") ;;
+        esac
+    done
+
     sudo -v || die "sudo authentication failed"
     if is_garuda; then
         local answer=""
@@ -144,8 +184,240 @@ cmd_update() {
                 ;;
         esac
     fi
+
     info "updating system and AUR packages → paru -Syu"
-    exec paru -Syu "$@"
+    # No exec here any more — flatpak and snap still want their turn afterwards.
+    paru -Syu "${paru_args[@]}" || die "paru -Syu failed"
+
+    if [[ "$do_flatpak" -eq 1 ]] && has_flatpak; then
+        info "updating flatpaks → flatpak update"
+        flatpak update || warn "flatpak update failed — continuing"
+    fi
+
+    if [[ "$do_snap" -eq 1 ]] && has_snap; then
+        info "updating snaps → snap refresh"
+        sudo snap refresh || warn "snap refresh failed — continuing"
+    fi
+}
+
+flatpak_apps() {
+    # $1 = --system | --user ; app IDs only, runtimes excluded
+    flatpak list "$1" --app --columns=application 2>/dev/null | grep -v '^$' || true
+}
+
+# app -> origin remote. Read from --columns (machine-readable and not localized);
+# `flatpak info` labels are translated, so they must not be parsed.
+flatpak_origin() {
+    flatpak list --system --app --columns=application,origin 2>/dev/null \
+        | awk -v a="$1" -F'\t' '$1==a {print $2; exit}'
+}
+
+# URL of a system remote, or empty. Sideloaded apps (installed from a .flatpak
+# bundle) get a hidden remote with a blank URL — `flatpak remotes` does not even
+# list it, so fall back to the ostree config before giving up.
+flatpak_remote_url() {
+    local name="$1" url=""
+    url="$(flatpak remotes --system --columns=name,url 2>/dev/null \
+           | awk -v o="$name" -F'\t' '$1==o {print $2; exit}')"
+    if [[ -z "$url" ]] && [[ -r /var/lib/flatpak/repo/config ]]; then
+        url="$(awk -v o="$name" '
+            $0 == "[remote \"" o "\"]" { inside = 1; next }
+            /^\[/ { inside = 0 }
+            inside && /^url=/ { sub(/^url=/, ""); print; exit }
+        ' /var/lib/flatpak/repo/config)"
+    fi
+    printf '%s' "$url"
+}
+
+# Does polkit let an active session update signed system flatpaks without a
+# password? If yes, moving them to a per-user install buys nothing.
+flatpak_active_allowed() {
+    command -v pkaction >/dev/null 2>&1 || return 1
+    pkaction --action-id org.freedesktop.Flatpak.app-update --verbose 2>/dev/null \
+        | grep -q 'implicit active:[[:space:]]*yes'
+}
+
+cmd_flatpaks() {
+    has_flatpak || die "flatpak is not installed"
+
+    local -a sys_apps=() user_apps=()
+    mapfile -t sys_apps  < <(flatpak_apps --system)
+    mapfile -t user_apps < <(flatpak_apps --user)
+
+    printf '%sflatpak%s — %s%d%s system-wide, %s%d%s per-user\n\n' \
+        "${C_BOLD}" "${C_RESET}" \
+        "${C_BOLD}" "${#sys_apps[@]}" "${C_RESET}" \
+        "${C_BOLD}" "${#user_apps[@]}" "${C_RESET}"
+
+    if [[ "${#sys_apps[@]}" -gt 0 ]]; then
+        printf '%ssystem%s  %s(/var/lib/flatpak)%s\n' \
+            "${C_CYAN}" "${C_RESET}" "${C_DIM}" "${C_RESET}"
+        flatpak list --system --app --columns=application,size 2>/dev/null \
+            | sed 's/^/  /'
+    fi
+    if [[ "${#user_apps[@]}" -gt 0 ]]; then
+        printf '\n%suser%s  %s(~/.local/share/flatpak)%s\n' \
+            "${C_CYAN}" "${C_RESET}" "${C_DIM}" "${C_RESET}"
+        flatpak list --user --app --columns=application,size 2>/dev/null \
+            | sed 's/^/  /'
+    fi
+
+    # --- recommendation ------------------------------------------------------
+    [[ "${#sys_apps[@]}" -gt 0 ]] || return 0
+    printf '\n'
+    if flatpak_active_allowed; then
+        info "polkit allows an active session to update system flatpaks without a password"
+        printf '  %sMoving them to a per-user install is not necessary — it would re-download\n' "${C_DIM}"
+        printf '  every app and runtime. Only worth it if updates must run with no active\n'
+        printf '  session at all (a real cron job / timer without a login).%s\n' "${C_RESET}"
+    else
+        warn "system flatpaks need authorization to update on this machine"
+        printf '  %sPer-user installs never need a password:%s %smao flatpak-to-user%s\n' \
+            "${C_DIM}" "${C_RESET}" "${C_BOLD}" "${C_RESET}"
+    fi
+}
+
+cmd_flatpak_to_user() {
+    has_flatpak || die "flatpak is not installed"
+
+    local dry=0 assume_yes=0
+    local arg
+    for arg in "$@"; do
+        case "$arg" in
+            --dry-run) dry=1 ;;
+            -y|--yes)  assume_yes=1 ;;
+            *)         die "flatpak-to-user: unknown option: $arg" ;;
+        esac
+    done
+
+    local -a apps=()
+    mapfile -t apps < <(flatpak_apps --system)
+    if [[ "${#apps[@]}" -eq 0 ]]; then
+        info "no system-wide flatpak apps — nothing to migrate"
+        return 0
+    fi
+
+    # --- split into migratable and not ---------------------------------------
+    # An app whose origin has no URL came from a local .flatpak bundle; there is
+    # no remote to reinstall it from, so it must stay where it is.
+    local app origin url
+    local -a movable=() stuck=()
+    for app in "${apps[@]}"; do
+        origin="$(flatpak_origin "$app")"
+        url="$(flatpak_remote_url "${origin:-}")"
+        if [[ -n "$origin" ]] && [[ -n "$url" ]]; then
+            movable+=("$app")
+        else
+            stuck+=("$app")
+        fi
+    done
+
+    # --- preview -------------------------------------------------------------
+    printf '%sPlan%s — move %d of %d app(s) to your user install:\n\n' \
+        "${C_BOLD}" "${C_RESET}" "${#movable[@]}" "${#apps[@]}"
+    for app in "${movable[@]}"; do
+        origin="$(flatpak_origin "$app")"
+        printf '  %s%s%s  %s(from %s)%s\n' \
+            "${C_GREEN}" "$app" "${C_RESET}" "${C_DIM}" "${origin}" "${C_RESET}"
+    done
+    if [[ "${#stuck[@]}" -gt 0 ]]; then
+        printf '\n  %sstaying system-wide — installed from a local bundle, no remote to\n' "${C_YELLOW}"
+        printf '  reinstall from:%s\n' "${C_RESET}"
+        for app in "${stuck[@]}"; do
+            printf '    %s%s%s\n' "${C_DIM}" "$app" "${C_RESET}"
+        done
+    fi
+    if [[ "${#movable[@]}" -eq 0 ]]; then
+        printf '\n'
+        info "nothing can be migrated"
+        return 0
+    fi
+    printf '\n  %sEach app is installed for your user first, and only removed from the\n' "${C_DIM}"
+    printf '  system install once that succeeded. Runtimes follow as dependencies, so\n'
+    printf '  expect a sizeable download. App data in ~/.var/app is shared and stays\n'
+    printf '  untouched. Removing system apps may ask for your password.%s\n\n' "${C_RESET}"
+
+    if flatpak_active_allowed; then
+        warn "note: your system flatpaks already update without a password (polkit allow_active)"
+    fi
+
+    if [[ "$dry" -eq 1 ]]; then
+        info "dry run — nothing was changed"
+        return 0
+    fi
+
+    if [[ "$assume_yes" -ne 1 ]]; then
+        if [[ ! -t 0 ]]; then
+            die "flatpak-to-user needs a terminal to confirm (or pass -y)"
+        fi
+        local answer=""
+        printf '%smaomao:%s Proceed? [y/N] ' "${C_CYAN}" "${C_RESET}" >&2
+        IFS= read -r answer 2>/dev/null || answer=""
+        case "${answer,,}" in
+            y|yes) ;;
+            *) info "aborted"; return 0 ;;
+        esac
+    fi
+
+    # --- make sure the origins exist as user remotes --------------------------
+    for app in "${movable[@]}"; do
+        origin="$(flatpak_origin "$app")"
+        if ! flatpak remotes --user --columns=name 2>/dev/null | grep -qx "$origin"; then
+            url="$(flatpak_remote_url "$origin")"
+            info "adding user remote: $origin"
+            flatpak remote-add --user --if-not-exists "$origin" "$url" \
+                || warn "could not add remote $origin"
+        fi
+    done
+
+    # --- migrate app by app ---------------------------------------------------
+    local -a moved=() failed=()
+    for app in "${movable[@]}"; do
+        origin="$(flatpak_origin "$app")"
+        info "installing for user: $app"
+        if ! flatpak install --user -y "$origin" "$app"; then
+            warn "user install failed: $app — leaving the system copy in place"
+            failed+=("$app")
+            continue
+        fi
+        info "removing system copy: $app"
+        if flatpak uninstall --system -y "$app"; then
+            moved+=("$app")
+        else
+            warn "could not remove the system copy of $app — it is now installed twice"
+            failed+=("$app")
+        fi
+    done
+
+    if [[ "${#moved[@]}" -gt 0 ]]; then
+        info "reclaiming unused system runtimes → flatpak uninstall --system --unused"
+        flatpak uninstall --system --unused -y || warn "could not remove unused runtimes"
+    fi
+
+    printf '\n'
+    info "migrated: ${#moved[@]} — failed/skipped: ${#failed[@]}"
+    [[ "${#failed[@]}" -eq 0 ]] || printf '  %s%s%s\n' "${C_YELLOW}" "${failed[*]}" "${C_RESET}"
+}
+
+cmd_outdated() {
+    info "checking for available updates → paru -Qu"
+    paru -Qu "$@"
+
+    local extra
+    if has_flatpak; then
+        extra="$(flatpak_outdated)"
+        if [[ -n "$extra" ]]; then
+            info "flatpak updates:"
+            printf '%s\n' "$extra"
+        fi
+    fi
+    if has_snap; then
+        extra="$(snap_outdated)"
+        if [[ -n "$extra" ]]; then
+            info "snap updates:"
+            printf '%s\n' "$extra"
+        fi
+    fi
 }
 
 cmd_system() {
@@ -314,9 +586,15 @@ main() {
                        info "emptying package cache → paru -Scc"
                        exec paru -Scc "$@" ;;
         autoremove)    require_paru; cmd_autoremove "$@" ;;
-        outdated)      require_paru
-                       info "checking for available updates → paru -Qu"
-                       exec paru -Qu "$@" ;;
+        outdated)      require_paru; cmd_outdated "$@" ;;
+
+        # Flatpak helpers — these never touch paru, so no require_paru here.
+        # The --flag spellings are intercepted too; without them they would be
+        # forwarded to paru as unknown arguments.
+        flatpaks|flatpak-status|--flatpaks)
+                       cmd_flatpaks "$@" ;;
+        flatpak-to-user|--flatpak-to-user)
+                       cmd_flatpak_to_user "$@" ;;
 
         *)             # Everything else is passthrough.
                        require_paru
